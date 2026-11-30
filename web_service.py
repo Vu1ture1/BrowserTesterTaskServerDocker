@@ -1,4 +1,6 @@
+import csv
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -6,11 +8,12 @@ import re
 import time
 
 import psycopg2
-from psycopg2.extras import Json
-from flask import Flask, jsonify, request, send_from_directory
+from psycopg2.extras import Json, RealDictCursor
+from flask import Flask, jsonify, render_template_string, request, send_from_directory
 from werkzeug.exceptions import HTTPException
 
 import apply_zoom
+from impressum import status_name
 
 MAX_UPLOAD_BYTES = 1 << 30  # 1 GiB
 
@@ -86,6 +89,8 @@ def init_db(attempts=30, delay=2.0):
                 CREATE INDEX IF NOT EXISTS videos_zoom_queue ON videos (updated_at)
                 WHERE zoom_status IN ('pending', 'processing')
             """)
+            with open(os.path.join(BASE_DIR, "schema.sql"), encoding="utf-8") as f:
+                cur.execute(f.read())
     finally:
         conn.close()
 
@@ -103,6 +108,10 @@ def index():
             "GET  /media/<filename>",
             "GET  /videos",
             "POST /jobs/<id>/process  (re-run the zoom processing)",
+            "GET  /upload_companies  (CSV upload form)",
+            "POST /upload_companies  (multipart: file = companies CSV)",
+            "GET  /companies[?status=N|pending]",
+            "GET  /companies/<company_name>",
         ],
     )
 
@@ -284,6 +293,138 @@ def videos():
         }
         for row in rows
     ])
+
+# --- Companies ---
+
+# CSV header -> companies column; only these columns are written on (re-)import.
+CSV_COLUMNS = {
+    "Language": "language",
+    "Country": "country",
+    "Postcode": "postcode",
+    "City": "city",
+    "Street": "street",
+    "HouseNo": "house_no",
+    "Web": "web",
+}
+CSV_REQUIRED = ("Company Name", "Web")
+
+UPLOAD_COMPANIES_PAGE = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Upload companies</title></head>
+<body>
+  <h1>Upload companies CSV</h1>
+  <p>UTF-8, delimiter <code>;</code>, header:
+     <code>URL;Company Name;Language;Country;Postcode;City;Street;HouseNo;Web</code></p>
+  <form action="{{ url_for('upload_companies') }}" method="post" enctype="multipart/form-data">
+    <input type="file" name="file" accept=".csv,text/csv" required>
+    <button type="submit">Upload</button>
+  </form>
+  <p><a href="{{ url_for('companies') }}">All companies (JSON)</a></p>
+</body>
+</html>
+"""
+
+@app.get("/upload_companies")
+def upload_companies_form():
+    return render_template_string(UPLOAD_COMPANIES_PAGE)
+
+@app.post("/upload_companies")
+def upload_companies():
+    file = request.files.get("file")
+    if file is None:
+        return error(400, "Field 'file' is required.")
+    try:
+        text = file.read().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return error(400, "The CSV file must be UTF-8 encoded.")
+    if not text.strip():
+        return error(400, "The CSV file is empty.")
+
+    try:
+        reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=";", quotechar='"')
+        reader.fieldnames = [name.strip() for name in reader.fieldnames or []]
+        missing = [name for name in CSV_REQUIRED if name not in reader.fieldnames]
+        if missing:
+            return error(400, "CSV header is missing column(s): {}.".format(", ".join(missing)))
+        rows = list(reader)
+    except csv.Error as e:
+        return error(400, "Invalid CSV: {}".format(e))
+
+    columns = list(CSV_COLUMNS.values())
+    sql = """
+        INSERT INTO companies (company_name, {columns})
+        VALUES (%s, {placeholders})
+        ON CONFLICT (company_name) DO UPDATE SET {updates}, updated_at = NOW()
+        RETURNING (xmax = 0)
+    """.format(
+        columns=", ".join(columns),
+        placeholders=", ".join(["%s"] * len(columns)),
+        updates=", ".join("{0} = EXCLUDED.{0}".format(c) for c in columns),
+    )
+
+    imported = updated = skipped = 0
+    conn = get_db()
+    try:
+        with conn, conn.cursor() as cur:
+            for row in rows:
+                name = csv_value(row.get("Company Name"))
+                if name is None:
+                    skipped += 1
+                    continue
+                cur.execute(sql, [name] + [csv_value(row.get(header)) for header in CSV_COLUMNS])
+                if cur.fetchone()[0]:
+                    imported += 1
+                else:
+                    updated += 1
+    finally:
+        conn.close()
+
+    app.logger.info("Companies CSV: %s imported, %s updated, %s skipped", imported, updated, skipped)
+    return jsonify(imported=imported, updated=updated, total_rows=len(rows), skipped=skipped)
+
+@app.get("/companies")
+def companies():
+    status = request.args.get("status", "").strip().lower()
+    where, params = "", ()
+    if status in ("pending", "null"):
+        where = "WHERE status IS NULL"
+    elif status:
+        if not re.fullmatch(r"-?\d+", status):
+            return error(400, "Query parameter 'status' must be an integer or 'pending'.")
+        where, params = "WHERE status = %s", (int(status),)
+
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM companies {} ORDER BY id".format(where), params)
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    return jsonify([company_json(row) for row in rows])
+
+@app.get("/companies/<path:company_name>")
+def company(company_name):
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM companies WHERE company_name = %s", (company_name,))
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return error(404, "Company '{}' not found.".format(company_name))
+    return jsonify(company_json(row))
+
+def csv_value(value):
+    value = (value or "").strip()
+    return value or None
+
+def company_json(row):
+    result = dict(row)
+    result["status_name"] = status_name(row["status"])
+    for key in ("created_at", "updated_at"):
+        result[key] = row[key].isoformat()
+    return result
 
 @app.errorhandler(HTTPException)
 def http_error(e):

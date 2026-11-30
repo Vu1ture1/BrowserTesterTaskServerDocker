@@ -32,6 +32,21 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # One-off job, not started by `up`: docker compose run --rm enrich [--company NAME] [--limit N] [--status N]
+  enrich:
+    build: .
+    profiles: ["tools"]
+    entrypoint: ["python", "enrich_companies.py"]
+    user: www-data
+    environment:
+      <<: *db-env
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+
   db:
     image: postgres:16
     environment:

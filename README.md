@@ -2,11 +2,14 @@
 
 Stores recorded videos, looks them up by company name and serves them for playback in a browser. Videos uploaded with zoom events are post-processed in the background into a copy with a **Camtasia-style zoom** (smooth zoom-in → hold → zoom-out around the mouse position).
 
+It also keeps a **company list** imported from CSV. A separate script, `enrich_companies.py`, opens each company's website, finds its **Impressum / Imprint** page and extracts the legal data (name, address, register number, VAT id, phone, e-mail, responsible person) with the **DeepSeek API**. Only the legally relevant part of the page is sent, about 90–96% fewer tokens than the whole page text. See [Companies and Impressum extraction](#companies-and-impressum-extraction).
+
 - **web**: Flask behind Apache (mod_wsgi)
 - **worker**: renders the zoom with ffmpeg
 - **db**: PostgreSQL 16
+- **enrich**: one-off job that runs `enrich_companies.py`
 
-All three are started together with Docker Compose.
+The first three are started together with Docker Compose; `enrich` runs on demand.
 
 The client that records videos, marks zoom events (F5 or `window.__zoomAt`) and uploads them is in [BrowserTesterTask](https://github.com/Vu1ture1/BrowserTesterTask).
 
@@ -32,6 +35,7 @@ client ──► http://127.0.0.1:8000 ──► web container (port 80)
 | `web` | built from `Dockerfile` | Apache + mod_wsgi + Flask, host port `8000` → container port `80` |
 | `worker` | same image, `python worker.py` | Picks up pending videos and renders the zoom with ffmpeg |
 | `db` | `postgres:16` | Database; `web` and `worker` start only after `db` passes its healthcheck |
+| `enrich` | same image, `python enrich_companies.py` | Impressum extraction; profile `tools`, started only with `docker compose run --rm enrich` |
 
 | Volume | Mounted at | Contents |
 |---|---|---|
@@ -60,9 +64,14 @@ cp .env.example .env
 DB_NAME=videos
 DB_USER=video_user
 DB_PASSWORD=change_me
+
+DEEPSEEK_API_KEY=
+DEEPSEEK_MODEL=deepseek-chat
 ```
 
-Docker Compose reads `.env` automatically and passes these values to all containers. If `DB_PASSWORD` is missing, Compose stops with an error instead of starting with an empty password.
+Docker Compose reads `.env` automatically and passes these values to the containers. If `DB_PASSWORD` is missing, Compose stops with an error instead of starting with an empty password.
+
+`DEEPSEEK_API_KEY` is needed only by `enrich_companies.py`. Put the key you were given into `.env`, never into the code. `.env` is listed in `.gitignore` and `.dockerignore`, so it is neither committed nor copied into the image.
 
 ## Usage
 
@@ -131,6 +140,12 @@ curl "http://127.0.0.1:8000/get_video_url?company_name=ACME%20GmbH"
 | `GET`, `HEAD` | `/media/<filename>` | Serves an uploaded video (supports seeking) |
 | `GET`, `HEAD` | `/media/zoomed/<filename>` | Serves a zoomed video |
 | `GET` | `/videos` | Lists all records |
+| `GET` | `/upload_companies` | HTML form for uploading a companies CSV |
+| `POST` | `/upload_companies` | Imports / upserts a companies CSV (multipart field `file`) |
+| `GET` | `/companies[?status=N\|pending]` | All companies as JSON, optionally filtered by status |
+| `GET` | `/companies/<company_name>` | One company with the extracted fields, 404 if unknown |
+
+The company endpoints are described in [Companies and Impressum extraction](#companies-and-impressum-extraction).
 
 `/upload` and `/get_video_url` return:
 
@@ -238,6 +253,219 @@ It also handles these cases:
 | `WORKER_STALE_MINUTES` | `15` | When a `processing` job counts as abandoned |
 | `FFMPEG` | `ffmpeg` | ffmpeg binary |
 
+## Companies and Impressum extraction
+
+Two separate steps:
+
+```
+1. Import (web service, any time, free)
+   companies.csv ──► POST /upload_companies ──► companies table (status = NULL)
+   Only copies the CSV into PostgreSQL; no website is opened, DeepSeek is not called.
+
+2. Enrichment (run manually: docker compose run --rm enrich)
+   for each company in the table that is not OK yet:
+     web ──► home page ──► Impressum link ──► visible text ──► cut to the legal block
+         ──► DeepSeek ──► JSON ──► extracted columns + status
+```
+
+Enrichment **never starts by itself**: not after an upload and not on a schedule. It is a standalone program, as the task requires. It runs when you start it, processes the selected companies and exits. Uploading a CSV therefore costs no tokens. You decide when to spend them, and re-running skips companies that are already OK.
+
+```bash
+docker compose up -d --build                                        # web, worker, db
+curl -F "file=@companies.csv" http://127.0.0.1:8000/upload_companies  # or the form in a browser
+docker compose run --rm enrich                                      # sites + DeepSeek -> database
+curl http://127.0.0.1:8000/companies                                # results
+```
+
+### 1. Import the CSV
+
+The format is UTF-8 (with or without BOM), delimiter `;`, field qualifier `"`. It is the recorder input format plus a `Web` column; `Company Name` and `Web` are required columns. See [companies.csv](companies.csv):
+
+```
+URL;Company Name;Language;Country;Postcode;City;Street;HouseNo;Web
+https://duckduckgo.com;nutrimmun GmbH;German;Germany;48155;Münster;Am Mittelhafen;56;nutrimmun.de
+```
+
+Open http://127.0.0.1:8000/upload_companies in a browser, choose the file and press **Upload**, or use curl:
+
+```bash
+curl -F "file=@companies.csv" http://127.0.0.1:8000/upload_companies
+# {"imported": 5, "updated": 0, "total_rows": 5, "skipped": 0}
+```
+
+- **Upsert.** Each row is upserted by `company_name` with `INSERT ... ON CONFLICT (company_name) DO UPDATE`. `imported` counts new rows and `updated` counts existing ones (`RETURNING xmax = 0`). Rows without a company name are counted in `skipped`.
+- **Re-import is safe.** It updates only the CSV columns (`language`, `country`, `postcode`, `city`, `street`, `house_no`, `web`). `status` and all extracted fields are left untouched, and no duplicate rows are created.
+- **`Web` is stored as given.** A value like `www.example.de` is normalized only when the enrichment script fetches it.
+- **Errors return `400`:** a missing file, an empty or non-UTF-8 file, or a header without `Company Name` / `Web`.
+
+Read the data back:
+
+```bash
+curl http://127.0.0.1:8000/companies              # all companies
+curl http://127.0.0.1:8000/companies?status=0     # only OK; ?status=pending = not processed yet
+curl "http://127.0.0.1:8000/companies/Barolo%20%26%20Champagne%20GbR"
+```
+
+Each row contains all table columns (`raw_json` as an object) plus `status_name`.
+
+### 2. Run the enrichment
+
+```bash
+docker compose run --rm enrich                          # all companies that are not OK yet
+docker compose run --rm enrich --company "nutrimmun GmbH"
+docker compose run --rm enrich --limit 10 --status 4    # retry up to 10 companies that had an ERROR
+```
+
+| Option | Meaning |
+|---|---|
+| `--company NAME` | Only this company, whatever its status |
+| `--limit N` | At most N companies |
+| `--status N` | Only rows with this status (`pending` = not processed yet). Default: `status IS NULL OR status <> 0`, so OK rows are skipped and the script can be re-run safely |
+
+The script connects with the same `DB_*` variables as the web service and creates the `companies` table if needed. It reads `DEEPSEEK_API_KEY` from the environment, falling back to `.env`. It processes the companies in `id` order, with a 1 s pause between them (`REQUEST_DELAY`).
+
+Output from a run of the sample CSV:
+
+```
+INFO [1] nutrimmun GmbH (nutrimmun.de)
+INFO   Impressum: https://nutrimmun.de/impressum/
+INFO   Text: 4954 chars (~1238 tokens) -> 491 chars (~122 tokens), -91% [sandwich+snippets]
+INFO   DeepSeek: 517 prompt tokens (128 cached), 116 completion tokens, 1 call(s)
+INFO   -> OK (0)
+INFO [2] Barolo & Champagne GbR (baroloandchampagne.com)
+INFO   Impressum: https://www.baroloandchampagne.com/impressum
+INFO   Text: 8990 chars (~2247 tokens) -> 383 chars (~95 tokens), -96% [sandwich]
+INFO   DeepSeek: 490 prompt tokens (128 cached), 100 completion tokens, 1 call(s)
+INFO   -> OK (0)
+WARNING   -> NO_IMPRESSUM_LINK_FOUND (1): no Impressum/Imprint link on https://example.com/
+INFO   -> NO_WEBSITE (5): web is empty
+WARNING   -> ERROR (4): ConnectionError: ... Failed to resolve 'unreachable.invalid' ...
+INFO Done: 2 OK, 1 NO_IMPRESSUM_LINK_FOUND, 1 ERROR, 1 NO_WEBSITE
+INFO Impressum text: ~3485 tokens -> ~217 tokens sent (-94%); DeepSeek used 1007 prompt + 216 completion tokens
+```
+
+The `prompt tokens` reported by DeepSeek include the fixed system prompt, about 390 tokens. DeepSeek caches its start (`cached`), and cached tokens are cheaper.
+
+The resulting rows:
+
+| | nutrimmun GmbH | Barolo & Champagne GbR |
+|---|---|---|
+| `legal_name` | nutrimmun GmbH | Barolo & Champagne GbR |
+| `postal_address` | Am Mittelhafen 56, 48155 Münster, Deutschland | Diegelsbergerstr. 24, 73061 Ebersbach, Deutschland |
+| `handelsregister` | HRB 6160 | — |
+| `vat_number` | DE 217 733 235 | DE316472128 |
+| `phone` | +49 251 135 66-0 | +49 151 52700170 |
+| `email` | info@nutrimmun.de | ce@baroloandchampagne.com |
+| `responsible_person` | Sabine Harders | Claus Esslinger, Fabian Kehle |
+
+### Status codes
+
+Defined once as `impressum.Status` (`IntEnum`):
+
+| `status` | Name | Meaning |
+|---|---|---|
+| `NULL` | (pending) | Imported, not processed yet |
+| `0` | `OK` | Fields detected and the address is complete |
+| `1` | `NO_IMPRESSUM_LINK_FOUND` | The home page has no Impressum/Imprint link (the home page URL is logged) |
+| `2` | `PARSING_FAILED` | No field detected: empty JSON, all values null, or no JSON even after retries |
+| `3` | `ADDRESS_INCOMPLETE` | Some fields detected, but street / house_no / postcode / city are not all filled (country is optional) |
+| `4` | `ERROR` | Network error, HTTP 4xx/5xx or DeepSeek API error; logged, and the batch continues |
+| `5` | `NO_WEBSITE` | `web` is empty |
+
+For statuses 0, 2 and 3 all extracted columns, `impressum_url` and `raw_json` are written. For 1, 4 and 5 only `status` (and `impressum_url`, if it was already found) changes, so data from an earlier successful run is not wiped by a temporary network error.
+
+### How a company is processed
+
+1. **URL.** An empty `web` gives status 5. A URL without a scheme gets `https://`.
+2. **Impressum link.** The home page is fetched with `requests`, a browser `User-Agent` and a 20 s timeout. The script looks for an `<a>` whose visible text is `impressum` / `imprint`, ignoring case, spaces and punctuation. If there is none, it takes an `<a>` whose `href` contains one of these words. Relative links are resolved with `urljoin` (and `<base href>`). No link gives status 1.
+3. **Visible text.** The script removes `script`, `style`, `noscript`, `svg`, `nav`, `header`, `footer` and `form`, then calls `get_text` and normalizes whitespace, one line per block element. Two extras:
+   - **Hidden e-mails.** E-mails hidden by Cloudflare (`[email protected]`) are decoded, so the real address is not lost. nutrimmun.de uses this.
+   - **Footer fallback.** If the text without header/footer has no legal data at all, the text including them is used (some sites put the Impressum data into the footer).
+4. **Token optimization:** see below.
+5. **DeepSeek.** The request goes to `POST https://api.deepseek.com/chat/completions` with:
+   - the system prompt from the task, which says "JSON" and contains the exact schema;
+   - `response_format: {"type": "json_object"}`, `max_tokens: 1024`, `temperature: 0`.
+
+   Retries:
+   - blank or non-JSON content is retried up to 3 times with backoff (2 s, 4 s);
+   - HTTP 429/5xx and network errors are retried too;
+   - other HTTP errors (401, 402 …) fail immediately.
+
+   The JSON is validated with `json.loads`. Missing keys and junk values (`""`, `"null"`, `"n/a"`) are tolerated and become `null`.
+6. **Saving.** The status is decided as listed above. The JSON maps to the columns like this:
+   - `legal_name` ← `company_name` (falls back to the CSV name);
+   - `postal_address` ← the address joined into one string: `street house_no, postcode city, country`;
+   - `handelsregister`, `vat_number`, `phone`, `email`, `responsible_person` ← the JSON fields of the same name;
+   - `raw_json` ← the whole parsed JSON object.
+
+### Token optimization
+
+An Impressum page is mostly noise. On baroloandchampagne.com, 150 of the 229 text lines are the shop menu, and the legal data is followed by about 5 000 characters of disclaimer. The legal data itself is a short, contiguous block of short lines. The optimizer (`impressum.optimize_text`) keeps only that block.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MIN_OPTIMIZE_CHARS` | `1500` | Text up to this length is sent unchanged |
+| `MAX_TEXT_CHARS` | `8000` (≈ 2000 tokens) | Hard budget: nothing longer is ever sent |
+| `TAIL_CHARS` (M) | `400` | At most this much is kept after the last data point |
+
+Both thresholds can be changed with environment variables of the same name. The task's example uses one 8000-character threshold. Here it is split in two, because a typical legal block is 300–1000 characters: even a 5 000-character page (nutrimmun.de) is about 90% noise and worth cutting. Tokens are estimated as `len(text) // 4`.
+
+How the cut points are found:
+
+1. **Boilerplate lines are dropped.** These are short lines with cookie / Datenschutz / AGB / Warenkorb / Menü / © / "springen" / language names, and symbol-only lines (`®`, `|`). Repeated `Impressum` lines are dropped too; the last one is kept, because menu items come first and the page heading comes right before the data. Lines that contain legal data are never dropped.
+2. **Strong data points are located.** Each has a regex:
+   - **phone:** `+49` / `0049` followed by digits. The `0049` inside an IBAN is ignored.
+   - **VAT:** `DE` + 9 digits, also when written with spaces (`DE 217 733 235`, as on nutrimmun.de; the plain `DE\s?\d{9}` would miss it).
+   - **e-mail.**
+   - **register:** `HRB`/`HRA` + number, `Registergericht`, `Amtsgericht`, `Handelsregister`.
+   - **responsibility:** `Verantwortlich`, `Inhaltlich verantwortlich`, `Vertreten durch`, `Geschäftsführer`, `Gesellschafter`, `Inhaber`, `Vorstand`, `V.i.S.d.P.`. Lower-case "verantwortlich" in disclaimer prose ("sind wir … verantwortlich") deliberately does not match.
+3. **The legal block is the densest group of data points.** Points less than 600 characters apart form a group. The group with the most different kinds of data wins. This also handles pages where the disclaimer mentions an e-mail address again far below.
+4. **Head cut:** the last heading before the block that starts a line: `Impressum`, `Imprint`, `Angaben gemäß § 5 TMG/DDG`, `Anbieter`, `Diensteanbieter`. A heading line right above it, such as `Impressum` above `Anbieter`, is kept too. The company name and address usually sit between the heading and the first data point, so they are kept. Without a heading within 1500 characters, 300 characters before the first data point are kept instead.
+5. **Tail cut:** the end of the line with the last data point. After it, the script keeps short lines (bank details, a second address) until it reaches one of these:
+   - a prose line (≥ 120 characters);
+   - a section heading (`Haftung`, `Urheberrecht`, `Datenschutz`, `Streitbeilegung`, `Bildnachweis`, …);
+   - `TAIL_CHARS` characters.
+
+   Legal data is short key/value lines, while disclaimers are long prose. So the cut usually lands exactly where the disclaimer starts, earlier than the fixed +400.
+6. **Snippets.** If a kind of data occurs only outside the block, its line is appended after `...`. On nutrimmun.de the only `+49` number is in a contact sentence at the very end of the page.
+7. **Verification.** If the page has a heading before the block but the cut lost it, the cut is extended to the heading, or the whole text is used if that would exceed the budget. A cut without any data point falls back to the whole text.
+8. **Budget.** A result longer than `MAX_TEXT_CHARS` is reduced in two steps:
+   - first to lines with a known key (Straße, Tel, E-Mail, USt, HRB, GmbH, a postcode, …) ±1 line;
+   - then, as a last resort, to the first and last 4000 characters.
+
+The strategy that was used is logged per company, for example `sandwich`, `sandwich+snippets`, `fallback-whole` or `no-signals+window`.
+
+What DeepSeek receives for baroloandchampagne.com (383 of 8990 characters):
+
+```
+Impressum
+Anbieter
+Barolo & Champagne GbR
+Gesellschafter: Claus Esslinger, Fabian Kehle
+Diegelsbergerstr. 24 | 73061 Ebersbach | Deutschland
+Mobil: 0151 - 5270 0170
+Kontakt: ce@baroloandchampagne.com
+USt-IDNr.: DE316472128
+Bankverbindungen:
+Barolo & Champagne GbR
+IBAN: DE03 6105 0000 0049 0838 82
+BIC: GOPSDE6GXXX
+Kreissparkasse Göppingen
+Paypal ME:
+www.paypal.me/baroloandchampagne
+```
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `DEEPSEEK_API_KEY` | — | Required |
+| `DEEPSEEK_MODEL` | `deepseek-chat` | Model (stable alias; `GET /models` also lists `deepseek-flash` and `deepseek-v4-pro`) |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | API base URL |
+| `MIN_OPTIMIZE_CHARS`, `MAX_TEXT_CHARS` | `1500`, `8000` | Optimizer thresholds |
+| `HTTP_TIMEOUT` | `20` | Timeout for fetching web pages, seconds |
+| `REQUEST_DELAY` | `1` | Pause between companies, seconds |
+
+Pages that build their footer with JavaScript are not supported, so their Impressum link is not found (status 1). The task allows Playwright as a fallback for this case, but it is not included here, to keep the image small.
+
 ## How the web service works
 
 - **Apache + mod_wsgi.** `apache/video_service.conf` defines the VirtualHost.
@@ -269,6 +497,8 @@ CREATE TABLE IF NOT EXISTS videos (
     processed_at        TIMESTAMPTZ
 );
 ```
+
+The `companies` table is defined in [schema.sql](schema.sql) (`CREATE TABLE IF NOT EXISTS`, plus an index on `status`). Both `web_service.py` and `enrich_companies.py` run it on start.
 
 File names are derived from the company name: characters other than `A-Z a-z 0-9 . _ -` become `_`, so `ACME GmbH` is saved as `ACME_GmbH.webm` and its zoomed copy as `zoomed/ACME_GmbH.webm`. If two different companies map to the same name, the second one gets a short hash suffix.
 
@@ -302,8 +532,26 @@ Integration tests (`tests/test_docker_integration.py`) run against the running D
 
 The test video is generated by ffmpeg inside the image, so no media files are needed. Test rows and files are deleted afterwards. If the service is not running, these tests are skipped.
 
+Unit tests for the Impressum extraction (`tests/test_impressum.py`) need no network, database or API key. HTTP and DeepSeek are replaced by fakes. They cover:
+- URL normalization and link finding (text, href fallback, relative links, `<base>`);
+- visible-text extraction and Cloudflare e-mail decoding;
+- the data-point regexes;
+- every optimizer path: unchanged, sandwich, tail cut, snippets, nearest heading, no heading, window;
+- the DeepSeek request format, retries on blank/non-JSON output and on 429/5xx, and API errors;
+- status decisions and DB mapping;
+- `enrich()` for statuses 0–5.
+
+Integration tests for companies (`tests/test_companies_integration.py`) use the running stack:
+- the upload form;
+- import and idempotent re-import, which does not overwrite status or extracted fields;
+- list, filter and 404/400 errors;
+- `docker compose run enrich` for a company without a website (5) and an unreachable one (4).
+
+These cases never reach DeepSeek, so the tests use no tokens.
+
 ```bash
 docker compose up -d --build
+pip install pytest requests beautifulsoup4 lxml psycopg2
 python -m pytest -v tests              # unit + integration (~1 min)
 ```
 
@@ -319,11 +567,17 @@ Set `ZOOM_TEST_SERVER` to test a service at another address (default `http://127
 | `web_service.wsgi` | mod_wsgi entry point |
 | `worker.py` | Background zoom worker |
 | `apply_zoom.py` | Zoom post-processing with ffmpeg `zoompan` (also a CLI tool) |
+| `schema.sql` | `companies` table |
+| `impressum.py` | Status codes, link finding, text extraction, token optimization, DeepSeek client |
+| `enrich_companies.py` | Enrichment script (CLI) |
+| `companies.csv` | Sample companies CSV |
 | `tests/test_apply_zoom.py` | pytest unit tests for the zoom logic |
 | `tests/test_docker_integration.py` | pytest integration tests for the Docker stack |
+| `tests/test_impressum.py` | pytest unit tests for the Impressum extraction |
+| `tests/test_companies_integration.py` | pytest integration tests for the company endpoints and the enrichment script |
 | `apache/video_service.conf` | Apache VirtualHost |
 | `requirements.txt` | Python dependencies (`mod-wsgi` is installed only on Linux) |
-| `.env.example` | Template for `.env` with database settings |
+| `.env.example` | Template for `.env` with database settings and the DeepSeek key |
 
 ## Running without Docker (development)
 
@@ -336,4 +590,7 @@ pip install -r requirements.txt
 $env:DB_NAME = "videos"; $env:DB_USER = "video_user"; $env:DB_PASSWORD = "..."
 python web_service.py      # web service on 0.0.0.0:8000 (FLASK_HOST / FLASK_PORT to change)
 python worker.py           # in a second terminal; needs ffmpeg on PATH or FFMPEG=<path>
+python enrich_companies.py # Impressum extraction; reads DEEPSEEK_API_KEY from the environment or .env
 ```
+
+The Compose stack does not publish PostgreSQL's port, so with Docker run the script as `docker compose run --rm enrich`.
