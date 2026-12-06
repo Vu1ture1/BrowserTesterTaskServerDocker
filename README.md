@@ -466,6 +466,12 @@ www.paypal.me/baroloandchampagne
 
 Pages that build their footer with JavaScript are not supported, so their Impressum link is not found (status 1). The task allows Playwright as a fallback for this case, but it is not included here, to keep the image small.
 
+## Desktop recorder
+
+Run `docker compose up -d --build` to start the upload service and database. PostgreSQL is published on `127.0.0.1:5433` for the host-side Python recorder. Set `DB_HOST_PORT` in this project's `.env` to choose a different host port, and use that value as `DB_PORT` in the client. The containers use `db:5432`.
+
+The client reads companies and writes missing address details through PostgreSQL. `POST /upload` stores the WebM and its URL in `videos`. See the [client setup and sample run](../BrowserTesterTask/README.md#task-5-record-qwfv-on-magento-checkout).
+
 ## How the web service works
 
 - **Apache + mod_wsgi.** `apache/video_service.conf` defines the VirtualHost.

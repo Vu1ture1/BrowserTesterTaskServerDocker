@@ -113,7 +113,7 @@ def html_of(response):
 LINK_WORDS = ("impressum", "imprint")
 
 def find_impressum_link(html, base_url):
-    """1) <a> whose visible text is 'Impressum'/'Imprint'; 2) <a> whose href contains one of them."""
+    """Prefer explicit Impressum links, then look for the site's company details page."""
     soup = BeautifulSoup(html, "lxml")
     base = soup.find("base", href=True)
     if base is not None:
@@ -131,6 +131,10 @@ def find_impressum_link(html, base_url):
             return urljoin(base_url, href)
     for a, href in anchors:
         if any(word in href.lower() for word in LINK_WORDS):
+            return urljoin(base_url, href)
+    for a, href in anchors:
+        label = " ".join(a.get_text(" ", strip=True).casefold().split())
+        if label in ("unternehmensangaben", "unsere wichtigsten daten"):
             return urljoin(base_url, href)
     return None
 

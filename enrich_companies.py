@@ -77,32 +77,53 @@ def select_companies(company=None, status=None, limit=None):
     finally:
         conn.close()
 
-def save(company_id, status, impressum_url=None, fields=None, raw_json=None):
-    """Failure paths store only the status (and the Impressum URL if it is known); a finished
-    extraction stores all extracted columns."""
+def save(company_id, status, impressum_url=None, fields=None, raw_json=None, *, address=None):
+    """Save extraction metadata; Task 5 can also fill empty address columns in the same transaction."""
+    assignments = ["updated_at = NOW()"]
+    params = []
     if fields is None:
-        sql = "UPDATE companies SET status = %s, impressum_url = COALESCE(%s, impressum_url), updated_at = NOW() WHERE id = %s"
-        params = (int(status), impressum_url, company_id)
+        assignments.append("impressum_url = COALESCE(%s, impressum_url)")
+        params.append(impressum_url)
     else:
-        sql = """
-            UPDATE companies SET
-                status = %s, impressum_url = %s,
-                legal_name = %s, postal_address = %s, handelsregister = %s, vat_number = %s,
-                phone = %s, email = %s, responsible_person = %s, raw_json = %s,
-                updated_at = NOW()
-            WHERE id = %s
-        """
-        params = (
-            int(status), impressum_url,
-            fields["legal_name"], fields["postal_address"], fields["handelsregister"], fields["vat_number"],
-            fields["phone"], fields["email"], fields["responsible_person"],
-            Json(raw_json) if raw_json is not None else None,
-            company_id,
-        )
+        assignments.append("impressum_url = %s")
+        params.append(impressum_url)
+        for column in ("legal_name", "postal_address", "handelsregister", "vat_number",
+                       "phone", "email", "responsible_person"):
+            assignments.append(f"{column} = %s")
+            params.append(fields[column])
+        assignments.append("raw_json = %s")
+        params.append(Json(raw_json) if raw_json is not None else None)
+
+    returning = ""
+    if address is None:
+        assignments.append("status = %s")
+        params.append(int(status))
+    else:
+        columns = ("postcode", "city", "street", "house_no")
+        has_text = "{column} ~ '[^[:space:]]'"
+        resolved = [
+            f"CASE WHEN {has_text.format(column=column)} THEN {column} ELSE %s END"
+            for column in columns
+        ]
+        for column, expression in zip(columns, resolved):
+            assignments.append(f"{column} = {expression}")
+            params.append(address.get(column))
+        checks = [has_text.format(column=f"({expression})") for expression in resolved]
+        assignments.append(f"status = CASE WHEN {' AND '.join(checks)} THEN %s ELSE %s END")
+        params.extend(address.get(column) for column in columns)
+        params.extend((int(Status.OK), int(Status.ADDRESS_INCOMPLETE)))
+        returning = " RETURNING " + ", ".join(columns)
+
+    sql = "UPDATE companies SET " + ", ".join(assignments) + " WHERE id = %s" + returning
     conn = get_db()
     try:
-        with conn, conn.cursor() as cur:
-            cur.execute(sql, params)
+        with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, [*params, company_id])
+            if address is not None:
+                saved = cur.fetchone()
+                if saved is None:
+                    raise RuntimeError(f"Company {company_id} no longer exists")
+                return saved
     finally:
         conn.close()
 

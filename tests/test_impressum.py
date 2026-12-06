@@ -392,3 +392,9 @@ def test_parse_args():
         enrich_companies.parse_args(["--status", "ok"])
     with pytest.raises(SystemExit):
         enrich_companies.parse_args(["--limit", "0"])
+
+def test_company_details_are_a_fallback_for_impressum():
+    details = '<a href="/unsere-wichtigsten-daten">Unsere wichtigsten Daten</a>'
+    assert impressum.find_impressum_link(details, "https://shop.de/") == "https://shop.de/unsere-wichtigsten-daten"
+    explicit = '<a href="/impressum">Rechtliche Hinweise</a>'
+    assert impressum.find_impressum_link(details + explicit, "https://shop.de/") == "https://shop.de/impressum"
