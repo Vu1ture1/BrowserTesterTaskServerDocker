@@ -51,7 +51,7 @@ Both volumes survive `docker compose down` / `up`.
 
 ## Setup
 
-The database password is not stored in the repository. Copy the template and set your own password:
+Copy the environment template and set your database password and video link secret.
 
 ```bash
 # Windows
@@ -64,12 +64,16 @@ cp .env.example .env
 DB_NAME=videos
 DB_USER=video_user
 DB_PASSWORD=change_me
+VIDEO_LINK_SECRET=<your randomly generated secret>
+VIDEO_BASE_URL=http://localhost:8000
 
 DEEPSEEK_API_KEY=
 DEEPSEEK_MODEL=deepseek-chat
 ```
 
-Docker Compose reads `.env` automatically and passes these values to the containers. If `DB_PASSWORD` is missing, Compose stops with an error instead of starting with an empty password.
+Generate the link secret with `python -c "import secrets; print(secrets.token_hex(32))"`
+and put the generated value into `.env`. Docker Compose reads the environment
+file and requires both `DB_PASSWORD` and `VIDEO_LINK_SECRET`.
 
 `DEEPSEEK_API_KEY` is needed only by `enrich_companies.py`. Put the key you were given into `.env`, never into the code. `.env` is listed in `.gitignore` and `.dockerignore`, so it is neither committed nor copied into the image.
 
@@ -140,6 +144,8 @@ curl "http://127.0.0.1:8000/get_video_url?company_name=ACME%20GmbH"
 | `GET`, `HEAD` | `/media/<filename>` | Serves an uploaded video (supports seeking) |
 | `GET`, `HEAD` | `/media/zoomed/<filename>` | Serves a zoomed video |
 | `GET` | `/videos` | Lists all records |
+| `GET` | `/watch?id=<token>` | HTML5 player for the requested company |
+| `POST` | `/watch_progress` | Record view time using JSON `token` and `seconds` |
 | `GET` | `/upload_companies` | HTML form for uploading a companies CSV |
 | `POST` | `/upload_companies` | Imports / upserts a companies CSV (multipart field `file`) |
 | `GET` | `/companies[?status=N\|pending]` | All companies as JSON, optionally filtered by status |
@@ -472,6 +478,52 @@ Run `docker compose up -d --build` to start the upload service and database. Pos
 
 The client reads companies and writes missing address details through PostgreSQL. `POST /upload` stores the WebM and its URL in `videos`. See the [client setup and sample run](../BrowserTesterTask/README.md#task-5-record-qwfv-on-magento-checkout).
 
+## Task 6 - Shareable video player
+
+Set `VIDEO_LINK_SECRET` in `.env` to a long random value generated once with
+`python -c "import secrets; print(secrets.token_hex(32))"`. Keep the secret
+private. Set `VIDEO_BASE_URL` to the public address where recipients can reach
+this service (use `http://localhost:8000` for local testing).
+
+Rebuild and start the existing stack. PostgreSQL adds `link_token` and
+`video_opened` to existing companies automatically.
+
+```powershell
+docker compose up -d --build
+docker compose exec web python make_video_links.py --company "Rupp Landhandel"
+docker compose exec web python make_video_links.py
+docker compose exec web python make_video_links.py --base-url http://localhost:8000 --force
+```
+
+The generator issues HMAC-SHA256 links for companies whose `company_name`
+also has a non-empty `videos.video_url`. Existing tokens are skipped on
+ordinary runs. Use `--force` to print and regenerate links with the current
+secret. After rotating the secret, run `--force` for all companies to replace
+their previous tokens.
+
+Open a printed `/watch?id=...` link in the browser. It selects the company's
+uploaded video and provides native play, pause and seek controls. The page
+measures real playback time and reports it on playback completion or tab close.
+The server ignores views of five seconds or less. Longer views are stored as
+completed whole seconds in `companies.video_opened`, and PostgreSQL keeps the
+maximum (the value is capped at 24 hours). At the end, the page displays
+**Try our Demo Shop** linking to the QAddress demo site.
+
+The existing `/companies` endpoints expose `video_opened` for inspection.
+Share tokens are only printed by the generator. `/watch` returns HTTP 400 when
+the token is missing and HTTP 404 for an unknown link or unavailable video.
+Stored local media URLs can also be played from the public watch host.
+The existing Apache media alias supports Range requests, including seeking.
+
+Run the Task 6 integration tests against the running Compose stack with
+`python -m pytest tests/test_watch_integration.py -q`. To run the browser
+test too, install Playwright and its Chromium browser in the test environment
+(`pip install playwright` and `python -m playwright install chromium`).
+
+The share links protect against guessing neighbouring company IDs. A deployment
+that exposes the original administrative endpoints and direct media URLs also
+makes that older functionality available to visitors.
+
 ## How the web service works
 
 - **Apache + mod_wsgi.** `apache/video_service.conf` defines the VirtualHost.
@@ -571,6 +623,8 @@ Set `ZOOM_TEST_SERVER` to test a service at another address (default `http://127
 | `docker-compose.yml` | Services `web`, `worker` and `db`, volumes, healthcheck |
 | `web_service.py` | Flask application (PostgreSQL via psycopg2) |
 | `web_service.wsgi` | mod_wsgi entry point |
+| `make_video_links.py` | Generate and store shareable company links |
+| `templates/watch.html` | HTML5 player, view tracking and end screen |
 | `worker.py` | Background zoom worker |
 | `apply_zoom.py` | Zoom post-processing with ffmpeg `zoompan` (also a CLI tool) |
 | `schema.sql` | `companies` table |
@@ -581,6 +635,7 @@ Set `ZOOM_TEST_SERVER` to test a service at another address (default `http://127
 | `tests/test_docker_integration.py` | pytest integration tests for the Docker stack |
 | `tests/test_impressum.py` | pytest unit tests for the Impressum extraction |
 | `tests/test_companies_integration.py` | pytest integration tests for the company endpoints and the enrichment script |
+| `tests/test_watch_integration.py` | Task 6 link, progress and playback tests (browser test uses Playwright) |
 | `apache/video_service.conf` | Apache VirtualHost |
 | `requirements.txt` | Python dependencies (`mod-wsgi` is installed only on Linux) |
 | `.env.example` | Template for `.env` with database settings and the DeepSeek key |
@@ -599,4 +654,5 @@ python worker.py           # in a second terminal; needs ffmpeg on PATH or FFMPE
 python enrich_companies.py # Impressum extraction; reads DEEPSEEK_API_KEY from the environment or .env
 ```
 
-The Compose stack does not publish PostgreSQL's port, so with Docker run the script as `docker compose run --rm enrich`.
+The Compose stack publishes PostgreSQL on localhost at `DB_HOST_PORT` (5433 by default).
+Run the enrichment job inside Docker with `docker compose run --rm enrich`.

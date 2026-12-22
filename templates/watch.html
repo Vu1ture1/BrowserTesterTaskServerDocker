@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{{ company_name }} | Video</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      font-family: system-ui, sans-serif;
+      color: #edf2f7;
+      background: #101820;
+    }
+    main { width: min(100%, 960px); }
+    h1 { font-size: clamp(1.2rem, 3vw, 1.8rem); margin: 0 0 18px; font-weight: 600; }
+    video { display: block; width: 100%; height: auto; border-radius: 8px; background: #000; }
+    #endscreen { margin-top: 18px; padding: 26px; text-align: center; background: #1e2c38; border-radius: 8px; }
+    #endscreen[hidden] { display: none; }
+    #endscreen a {
+      display: inline-block;
+      padding: 12px 22px;
+      color: #10212e;
+      background: #a1e5d5;
+      border-radius: 6px;
+      text-decoration: none;
+      font-weight: 600;
+    }
+    #endscreen a:hover { background: #c5f2e8; }
+    #endscreen a:focus-visible { outline: 3px solid white; outline-offset: 4px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>{{ company_name }}</h1>
+    <video id="player" width="640" height="360" controls>
+      <source src="{{ video_url }}"{% if mime_type %} type="{{ mime_type }}"{% endif %}>
+      Your browser does not support HTML5 video.
+    </video>
+    <div id="endscreen" hidden>
+      <a href="https://demo.magento.qaddress.com" target="_blank" rel="noopener noreferrer">Try our Demo Shop</a>
+    </div>
+  </main>
+  <script>
+    const video = document.getElementById('player');
+    const endscreen = document.getElementById('endscreen');
+    const token = {{ token | tojson }};
+    const progressUrl = {{ url_for('watch_progress') | tojson }};
+    let watched = 0;
+    let startedAt = null;
+
+    function startWatching() {
+      if (startedAt === null && !video.paused && !video.seeking && !video.ended) {
+        startedAt = performance.now();
+      }
+    }
+
+    function stopWatching() {
+      if (startedAt !== null) {
+        watched += (performance.now() - startedAt) / 1000;
+        startedAt = null;
+      }
+    }
+
+    function report() {
+      if (watched <= 0) return;
+      const body = JSON.stringify({token, seconds: watched});
+      if (navigator.sendBeacon && navigator.sendBeacon(
+        progressUrl, new Blob([body], {type: 'application/json'})
+      )) return;
+      fetch(progressUrl, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body,
+        keepalive: true
+      }).catch(() => {});
+    }
+
+    video.addEventListener('playing', () => {
+      endscreen.hidden = true;
+      startWatching();
+    });
+    for (const event of ['pause', 'seeking', 'waiting', 'emptied', 'error']) {
+      video.addEventListener(event, stopWatching);
+    }
+    video.addEventListener('seeked', () => {
+      if (video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) startWatching();
+    });
+    video.addEventListener('ended', () => {
+      stopWatching();
+      endscreen.hidden = false;
+      report();
+    });
+    window.addEventListener('pagehide', () => {
+      stopWatching();
+      report();
+    });
+    window.addEventListener('pageshow', event => {
+      if (event.persisted && video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) startWatching();
+    });
+  </script>
+</body>
+</html>

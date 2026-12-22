@@ -2,14 +2,16 @@ import csv
 import hashlib
 import io
 import json
+import math
 import mimetypes
 import os
 import re
 import time
+from urllib.parse import urlsplit
 
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
-from flask import Flask, jsonify, render_template_string, request, send_from_directory
+from flask import Flask, jsonify, make_response, render_template, render_template_string, request, send_from_directory
 from werkzeug.exceptions import HTTPException
 
 import apply_zoom
@@ -107,6 +109,8 @@ def index():
             "GET  /get_video_url?company_name=<name>",
             "GET  /media/<filename>",
             "GET  /videos",
+            "GET  /watch?id=<token>  (company video player)",
+            "POST /watch_progress  (JSON: token, seconds)",
             "POST /jobs/<id>/process  (re-run the zoom processing)",
             "GET  /upload_companies  (CSV upload form)",
             "POST /upload_companies  (multipart: file = companies CSV)",
@@ -294,6 +298,101 @@ def videos():
         for row in rows
     ])
 
+WATCH_LOOKUP = """
+    FROM companies c
+    JOIN videos v ON v.company_name = c.company_name
+    WHERE c.link_token = %s AND v.video_url ~ '[^[:space:]]'
+"""
+MAX_WATCH_SECONDS = 24 * 60 * 60
+WATCH_TOKEN_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def watch_video(token):
+    """Look up an opaque token and its currently uploaded video in one query."""
+    if not WATCH_TOKEN_RE.fullmatch(token):
+        return None
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT c.company_name, v.video_url " + WATCH_LOOKUP, (token,))
+            return cur.fetchone()
+    finally:
+        conn.close()
+
+
+@app.get("/watch")
+def watch():
+    token = request.args.get("id", "").strip()
+    if not token:
+        return error(400, "Query parameter 'id' is required.")
+    video = watch_video(token)
+    if video is None:
+        return error(404, "Link invalid or unknown.")
+
+    video_url = video["video_url"]
+    location = urlsplit(video_url)
+    mime_type = mimetypes.guess_type(location.path)[0]
+    if location.path.lower().endswith(".ogg"):
+        mime_type = "video/ogg"
+
+    origin = urlsplit(request.host_url)
+    if (location.path.startswith(request.script_root + "/media/")
+            and (location.scheme, location.netloc) != (origin.scheme, origin.netloc)):
+        video_url = location.path
+
+    response = make_response(render_template(
+        "watch.html", company_name=video["company_name"], video_url=video_url,
+        mime_type=mime_type, token=token,
+    ))
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@app.post("/watch_progress")
+def watch_progress():
+    
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        return error(400, "Expected a JSON object with token and seconds.")
+    token, seconds = data.get("token"), data.get("seconds")
+    if not isinstance(token, str) or not token.strip():
+        return error(400, "Field 'token' is required.")
+    if (type(seconds) not in (int, float)
+            or (isinstance(seconds, float) and not math.isfinite(seconds))
+            or seconds < 0):
+        return error(400, "Field 'seconds' must be a finite non-negative number.")
+    token = token.strip()
+    if not WATCH_TOKEN_RE.fullmatch(token):
+        return error(404, "Link invalid or unknown.")
+
+    if seconds <= 5:
+        if watch_video(token) is None:
+            return error(404, "Link invalid or unknown.")
+        return jsonify(status="ignored")
+
+    whole_seconds = int(min(seconds, MAX_WATCH_SECONDS))
+    conn = get_db()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("""
+                UPDATE companies c
+                SET video_opened = GREATEST(c.video_opened, %s), updated_at = NOW()
+                WHERE c.link_token = %s
+                  AND EXISTS (
+                    SELECT 1 FROM videos v
+                    WHERE v.company_name = c.company_name AND v.video_url ~ '[^[:space:]]'
+                  )
+                RETURNING video_opened
+            """, (whole_seconds, token))
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return error(404, "Link invalid or unknown.")
+    return jsonify(status="recorded", video_opened=row[0])
+
+
 # --- Companies ---
 
 # CSV header -> companies column; only these columns are written on (re-)import.
@@ -421,6 +520,7 @@ def csv_value(value):
 
 def company_json(row):
     result = dict(row)
+    result.pop("link_token", None)  # Share tokens are issued only by the link generator.
     result["status_name"] = status_name(row["status"])
     for key in ("created_at", "updated_at"):
         result[key] = row[key].isoformat()

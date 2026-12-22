@@ -12,7 +12,10 @@ services:
       - "8000:80"
     volumes:
       - uploads:/app/uploads
-    environment: *db-env
+    environment:
+      <<: *db-env
+      VIDEO_LINK_SECRET: ${VIDEO_LINK_SECRET:?Set VIDEO_LINK_SECRET in .env}
+      VIDEO_BASE_URL: ${VIDEO_BASE_URL:-http://localhost:8000}
     depends_on:
       db:
         condition: service_healthy

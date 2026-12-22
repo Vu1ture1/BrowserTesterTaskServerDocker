@@ -20,7 +20,8 @@ RUN mod_wsgi-express module-config > /etc/apache2/mods-available/wsgi.load \
 COPY apache/video_service.conf /etc/apache2/sites-available/video_service.conf
 RUN a2dissite 000-default && a2ensite video_service
 
-COPY web_service.py web_service.wsgi apply_zoom.py worker.py impressum.py enrich_companies.py schema.sql ./
+COPY web_service.py web_service.wsgi apply_zoom.py worker.py impressum.py enrich_companies.py make_video_links.py schema.sql ./
+COPY templates/ ./templates/
 
 RUN mkdir -p /app/uploads/zoomed && chown -R www-data:www-data /app/uploads
 
