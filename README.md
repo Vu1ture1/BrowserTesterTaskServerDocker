@@ -524,6 +524,25 @@ The share links protect against guessing neighbouring company IDs. A deployment
 that exposes the original administrative endpoints and direct media URLs also
 makes that older functionality available to visitors.
 
+## Batch orchestration
+
+The [desktop orchestrator](../BrowserTesterTask/README.md#task-7---company-to-watch-link)
+uses the existing upload, enrichment and link tools. Run it in the client project
+with the same database configuration and local access to both repositories.
+The migration in `schema.sql` adds `pipeline_state` for the latest company/stage
+status, timestamps, failure and JSON details, and `pipeline_runs` for batch history.
+A dependency failure is stored as `skipped` with `detail.reason = 'blocked'`.
+The original `companies.status` codes still describe address extraction.
+
+```sql
+SELECT c.company_name, s.stage, s.status, s.detail, s.error
+FROM pipeline_state s JOIN companies c ON c.id = s.company_id
+ORDER BY c.id, s.id;
+
+SELECT id, started_at, finished_at, status, total, summary
+FROM pipeline_runs ORDER BY id DESC LIMIT 10;
+```
+
 ## How the web service works
 
 - **Apache + mod_wsgi.** `apache/video_service.conf` defines the VirtualHost.
